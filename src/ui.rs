@@ -269,7 +269,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                         tx.blur();
                     })
                     .on_secondary_press(move |s: &mut State, press, tx| {
-                        if !s.ready() || s.settings_open || s.dialog.is_some() {
+                        if !s.ready()
+                            || s.onboarding.is_some()
+                            || s.settings_open
+                            || s.dialog.is_some()
+                        {
                             return;
                         }
                         s.open_dialog(Dialog::WorkspaceMenu(id, (press.x, press.y)), tx);
@@ -503,7 +507,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(p.bg)
         .on_paste(|s: &mut State, text, tx| {
-            if !s.settings_open
+            if s.onboarding.is_none()
+                && !s.settings_open
                 && s.dialog.is_none()
                 && s.paste_confirmation.is_none()
                 && !s.palette.is_open()
@@ -551,6 +556,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .children(crate::settings_ui::panel(state, &p))
         .children(crate::command_palette::panel(state, &p, cx))
         .children(crate::breakout::panel(state, &p, cx))
+        .children(crate::onboarding::panel(state, &p))
 }
 
 /// Neutral surfaces for regular actions and transparent tab labels.

@@ -145,6 +145,21 @@ fn connection(
             let _ = tx.send(Message::Shutdown);
             return Ok(());
         }
+        Request::Control {
+            api_version,
+            command,
+        } => {
+            let (reply, response) = std::sync::mpsc::sync_channel(1);
+            tx.send(Message::Control {
+                api_version,
+                command,
+                reply,
+            })
+            .map_err(io::Error::other)?;
+            let response = response.recv().map_err(io::Error::other)?;
+            send(&mut stream, &Event::Control { response })?;
+            return Ok(());
+        }
         Request::Attach {
             cols,
             rows,
@@ -155,7 +170,7 @@ fn connection(
                 &mut stream,
                 &Event::Error {
                     serial: None,
-                    message: "expected an Attach request".into(),
+                    message: "expected an Attach or Control request".into(),
                 },
             );
         }

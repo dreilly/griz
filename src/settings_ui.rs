@@ -12,6 +12,7 @@ pub enum Page {
     #[default]
     Appearance,
     Shortcuts,
+    CommandLine,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -638,6 +639,19 @@ fn prefix_setting(state: &State, p: &Palette) -> El {
             })))
 }
 
+fn command_line(state: &State, p: &Palette) -> El {
+    crate::onboarding::command_line_content(state, p, false)
+        .child(divider(p))
+        .child(
+            row().w_full().child(
+                button("settings-open-setup", "Open setup guide", p)
+                    .fill(Color::TRANSPARENT)
+                    .border(1.0, p.line)
+                    .on_press_tx(State::open_onboarding),
+            ),
+        )
+}
+
 fn shortcuts(state: &State, p: &Palette) -> El {
     let mut list = col().w_full();
     let search = state.shortcut_search.text.to_lowercase();
@@ -735,6 +749,12 @@ pub fn panel(state: &State, p: &Palette) -> Option<El> {
     for (page, key, label, number) in [
         (Page::Appearance, "settings-appearance", "Appearance", "01"),
         (Page::Shortcuts, "settings-shortcuts", "Shortcuts", "02"),
+        (
+            Page::CommandLine,
+            "settings-command-line",
+            "Command line",
+            "03",
+        ),
     ] {
         let selected = state.settings_page == page;
         navigation = navigation.child(
@@ -780,6 +800,10 @@ pub fn panel(state: &State, p: &Palette) -> Option<El> {
                 .on_press_tx(move |s: &mut State, tx| {
                     s.settings_page = page;
                     s.recording = None;
+                    if page == Page::CommandLine {
+                        s.cli_status = crate::onboarding::detect();
+                        s.setup_message = None;
+                    }
                     tx.blur();
                     tx.scroll_to("settings-content", 0.0, 0.0);
                 }),
@@ -815,6 +839,7 @@ pub fn panel(state: &State, p: &Palette) -> Option<El> {
     let content = match state.settings_page {
         Page::Appearance => appearance(state, p),
         Page::Shortcuts => shortcuts(state, p),
+        Page::CommandLine => command_line(state, p),
     };
     let surface = crate::terminal_view::color(if state.settings.theme == Theme::Midnight {
         [17, 24, 35]

@@ -141,6 +141,12 @@ impl Client {
                                 "image receiver exposed a raw resource chunk",
                             ));
                         }
+                        Event::Control { .. } => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "attached GUI received a control response",
+                            ));
+                        }
                     }
                     drop(inbox);
                     wake();
@@ -182,7 +188,7 @@ impl Drop for Client {
     }
 }
 
-fn connect_or_start(stop: &AtomicBool) -> io::Result<UnixStream> {
+pub(crate) fn connect_or_start(stop: &AtomicBool) -> io::Result<UnixStream> {
     let path = socket_path()?;
     match UnixStream::connect(&path) {
         Ok(stream) => return Ok(stream),
@@ -194,6 +200,9 @@ fn connect_or_start(stop: &AtomicBool) -> io::Result<UnixStream> {
         Err(e) => return Err(e),
     }
     let executable = std::env::current_exe()?;
+    // PATH installers invoke Griz through a symlink. Resolve it before locating the
+    // version-matched griz-core beside the real app executable.
+    let executable = std::fs::canonicalize(&executable).unwrap_or(executable);
     let core = executable.with_file_name("griz-core");
     if !core.is_file() {
         return Err(io::Error::new(

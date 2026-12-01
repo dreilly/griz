@@ -18,6 +18,8 @@ pub const MAX_WORKSPACES: usize = 16;
 pub const MAX_TERMINALS: usize = 64;
 /// Bound frames per tab; a client view includes the active tab and, optionally, one preview tab.
 pub const MAX_PANES_PER_TAB: usize = 8;
+/// Version of the catalog-only, one-shot control API used by `griz` CLI commands.
+pub const CONTROL_API_VERSION: u16 = 1;
 pub type WorkspaceId = u64;
 pub type TerminalId = u64;
 
@@ -518,6 +520,126 @@ pub struct WorkspaceInfo {
     pub tabs: Vec<TabInfo>,
 }
 
+/// A deterministic workspace summary for control clients. Automatic names and
+/// directories follow the first tab's first terminal instead of any GUI selection.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ControlWorkspaceInfo {
+    pub id: WorkspaceId,
+    pub name: String,
+    pub custom_name: Option<String>,
+    pub directory: String,
+    pub accent: WorkspaceAccent,
+    pub terminals: Vec<TerminalInfo>,
+    pub tabs: Vec<TabInfo>,
+}
+
+/// Client-independent catalog used by one-shot control requests. It intentionally
+/// excludes rendered screens and GUI-window selection or presentation state.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ControlState {
+    pub core_pid: u32,
+    pub default_cwd: String,
+    pub workspaces: Vec<ControlWorkspaceInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControlCommand {
+    State,
+    CreateWorkspace {
+        name: String,
+        cwd: Option<String>,
+        accent: WorkspaceAccent,
+    },
+    RenameWorkspace {
+        workspace_id: WorkspaceId,
+        name: String,
+    },
+    SetWorkspaceAccent {
+        workspace_id: WorkspaceId,
+        accent: WorkspaceAccent,
+    },
+    CloseWorkspace {
+        workspace_id: WorkspaceId,
+    },
+    CreateTerminal {
+        workspace_id: WorkspaceId,
+        cwd: Option<String>,
+    },
+    SplitPane {
+        terminal_id: TerminalId,
+        placement: PanePlacement,
+        cwd: Option<String>,
+    },
+    MovePane {
+        terminal_id: TerminalId,
+        target_terminal_id: TerminalId,
+        placement: PanePlacement,
+    },
+    CloseTerminal {
+        terminal_id: TerminalId,
+    },
+    StartShell {
+        terminal_id: TerminalId,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControlResult {
+    State,
+    WorkspaceCreated {
+        workspace_id: WorkspaceId,
+        terminal_id: TerminalId,
+    },
+    WorkspaceRenamed {
+        workspace_id: WorkspaceId,
+    },
+    WorkspaceAccentSet {
+        workspace_id: WorkspaceId,
+    },
+    WorkspaceClosed {
+        workspace_id: WorkspaceId,
+    },
+    TerminalCreated {
+        workspace_id: WorkspaceId,
+        terminal_id: TerminalId,
+    },
+    PaneSplit {
+        workspace_id: WorkspaceId,
+        tab_id: TerminalId,
+        target_terminal_id: TerminalId,
+        terminal_id: TerminalId,
+        placement: PanePlacement,
+    },
+    PaneMoved {
+        terminal_id: TerminalId,
+        target_terminal_id: TerminalId,
+        placement: PanePlacement,
+    },
+    TerminalClosed {
+        terminal_id: TerminalId,
+    },
+    ShellStarted {
+        terminal_id: TerminalId,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ControlResponse {
+    Ok {
+        api_version: u16,
+        result: ControlResult,
+        state: ControlState,
+    },
+    Error {
+        api_version: u16,
+        message: String,
+        state: ControlState,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TerminalFrame {
     pub id: TerminalId,
@@ -581,6 +703,11 @@ pub enum Request {
     Command {
         serial: u64,
         command: Command,
+    },
+    /// One-shot catalog/control request. Unlike Attach, this never subscribes to frames.
+    Control {
+        api_version: u16,
+        command: ControlCommand,
     },
     Shutdown,
 }
@@ -721,6 +848,9 @@ pub enum Event {
         shell_pid: u32,
         byte_count: u32,
         line_count: u32,
+    },
+    Control {
+        response: ControlResponse,
     },
     Error {
         serial: Option<u64>,

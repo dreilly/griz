@@ -313,15 +313,71 @@ printf '\033]7501;state=clear\033\\'
 The second report's message decodes to “Tests passed”. Any application can use
 the same protocol; it is not specific to coding agents.
 
+## Command-line control
+
+`griz` with no subcommand opens the GUI. The same executable provides one-shot
+commands for scripts and coding agents without attaching to rendered terminal
+frames:
+
+```sh
+griz state
+griz workspace create api --cwd "$PWD" --accent purple
+griz workspace rename 2 "API work"
+griz workspace accent 2 orange
+griz terminal create 2 --cwd "$PWD/worker"
+griz pane split 2 --direction right --cwd "$PWD/web"
+griz pane move 4 --target 2 --placement bottom
+griz terminal restart 4
+griz terminal close 4
+griz workspace close 2
+```
+
+`workspace create` and `terminal create` default to the command's current directory.
+A split inherits the target pane's live directory unless `--cwd` is supplied.
+Directions are `left`, `right`, `top`, and `bottom`; pane moves also accept `swap`.
+Paths are resolved before being sent to the service and must identify existing
+directories.
+
+Add `--json` anywhere in a command for a versioned response containing both the
+operation result and the latest catalog. Created workspace and terminal IDs are
+returned directly rather than inferred from a later snapshot:
+
+```sh
+griz workspace create api --json
+```
+
+The control catalog contains workspace metadata, terminal metadata, agent status,
+and pane trees, but no screen cells or image resources. Commands use the same
+private, owner-only Unix socket as the GUI and start the adjacent `griz-core` when
+needed. `GRIZ_SOCKET` selects an isolated endpoint for development or testing.
+
+The optional first-launch guide installs a user-owned command at
+`~/.local/bin/griz`, pointing to the packaged app executable so app updates and the
+CLI cannot drift onto different versions. For zsh, bash, and sh it can also append
+an idempotent, labeled PATH block to the login profile. Unsupported shells receive
+the exact `export PATH="$HOME/.local/bin:$PATH"` instruction instead. Griz refuses
+to install from App Translocation or a development binary: move `Griz.app` to
+`/Applications` or `~/Applications` first. Existing unrelated `griz` commands are
+never overwritten. Reopen this flow with **Griz → Setup Guide…**, or manage it in
+**Settings → Command line**. Skipping setup does not affect the GUI.
+
+Workspace, tab, terminal, and split-tree mutations are shared and publish to every
+connected window. GUI-window selection, focused pane, zoom, sidebar visibility,
+and split ratios remain local presentation state and are not controllable yet.
+Closing a terminal or workspace ends its processes immediately; the CLI does not
+add an extra confirmation prompt.
+
 ## Two processes, independent lifetimes
 
 - **`griz-core`** owns the workspace catalog and each terminal's PTY, interactive
   shell, and libghostty-vt emulator. It consumes output even when a terminal is
   unselected or no GUI is attached.
-- **`griz`** is the disposable Rune client. It draws the active tab's panes and sends
-  addressed commands. It owns no PTY and does not link libghostty in production.
-- **`griz-protocol`** defines length-prefixed JSON over a private local
-  Unix socket. It has no Rune or terminal-library dependencies.
+- **`griz`** opens the disposable Rune client with no subcommand and provides the
+  one-shot control CLI otherwise. The GUI draws the active tab's panes and sends
+  addressed commands. Neither mode owns a PTY or links libghostty in production.
+- **`griz-protocol`** defines length-prefixed JSON over a private local Unix socket,
+  including the frame-bearing GUI stream and the versioned, catalog-only control
+  requests. It has no Rune or terminal-library dependencies.
 - **`griz-vt`** wraps the official C API through a small C shim compiled against the
   release headers. Styled cells come from RenderState, not plain-text formatting.
 
@@ -384,6 +440,10 @@ menu. Settings opens as an in-app modal panel, including while disconnected.
   Regular action buttons use a fixed **Soft** style with a subtle neutral fill,
   rounded corners, and consistent hover, press, and keyboard focus states. There
   is no button-style picker; older style preferences are ignored.
+- **Command line:** inspect whether `~/.local/bin/griz` points to the current app,
+  install it when absent, and add the directory to a supported login shell's PATH.
+  This page also reopens the optional setup guide. Conflicting existing commands are
+  reported but never replaced.
 - **Shortcuts:** search actions, click a binding, then press a new combination.
   Conflicts are rejected; **Clear** disables a binding and **Reset** restores its
   default. Escape cancels recording before dismissing Settings. Shortcuts require

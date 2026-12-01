@@ -8,7 +8,8 @@ mod validation;
 
 use clients::Outbox;
 use griz_protocol::{
-    Command, Event, Request, TerminalId, WorkspaceAccent, receive, send, socket_path,
+    Command, ControlCommand, ControlResponse, Event, Request, TerminalId, WorkspaceAccent, receive,
+    send, socket_path,
 };
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -32,6 +33,11 @@ enum Message {
         client_id: ClientId,
         serial: u64,
         command: Command,
+    },
+    Control {
+        api_version: u16,
+        command: ControlCommand,
+        reply: std::sync::mpsc::SyncSender<ControlResponse>,
     },
     Output {
         terminal_id: TerminalId,

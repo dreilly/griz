@@ -3,9 +3,11 @@ use crate::session::{Session, TerminalSize};
 use crate::validation::{directory_label, directory_path, validate_cwd, workspace_name};
 use crate::{ClientId, Message};
 use griz_protocol::{
-    Command, Event, MAX_INPUT, MAX_PANES_PER_TAB, MAX_TERMINALS, MAX_WORKSPACES, PaneLayout,
-    PanePlacement, PreviewFrame, PreviewTarget, Screen, SplitDirection, TabInfo, TerminalFrame,
-    TerminalId, TerminalInfo, ViewState, WorkspaceAccent, WorkspaceId, WorkspaceInfo, dimensions,
+    CONTROL_API_VERSION, Command, ControlCommand, ControlResponse, ControlResult, ControlState,
+    ControlWorkspaceInfo, Event, MAX_INPUT, MAX_PANES_PER_TAB, MAX_TERMINALS, MAX_WORKSPACES,
+    PaneLayout, PanePlacement, PreviewFrame, PreviewTarget, Screen, SplitDirection, TabInfo,
+    TerminalFrame, TerminalId, TerminalInfo, ViewState, WorkspaceAccent, WorkspaceId,
+    WorkspaceInfo, dimensions,
 };
 use griz_vt::{PasteResult, Terminal, Viewport};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -21,6 +23,7 @@ const RENDER_HOLD_TIMEOUT: Duration = Duration::from_secs(1);
 const DEFAULT_SIZE: (u16, u16) = (80, 24);
 const DEFAULT_CELL_SIZE: (u16, u16) = (8, 16);
 const MAX_CELL_SIZE: u16 = 512;
+const CONTROL_CLIENT_ID: ClientId = 0;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -337,6 +340,13 @@ impl Service {
                         serial,
                         command,
                     } => self.process_command(client_id, serial, command)?,
+                    Message::Control {
+                        api_version,
+                        command,
+                        reply,
+                    } => {
+                        let _ = reply.send(self.process_control(api_version, command)?);
+                    }
                     Message::Output {
                         terminal_id,
                         generation,
@@ -359,6 +369,234 @@ impl Service {
         })();
         self.shutdown();
         result
+    }
+
+    fn process_control(
+        &mut self,
+        api_version: u16,
+        command: ControlCommand,
+    ) -> Result<ControlResponse> {
+        self.refresh_directories();
+        if api_version != CONTROL_API_VERSION {
+            return Ok(ControlResponse::Error {
+                api_version: CONTROL_API_VERSION,
+                message: format!(
+                    "unsupported control API version {api_version}; core supports {CONTROL_API_VERSION}"
+                ),
+                state: self.control_state(),
+            });
+        }
+
+        let state_only = matches!(command, ControlCommand::State);
+        let result = if state_only {
+            Ok(ControlResult::State)
+        } else {
+            self.apply_control(command)
+        };
+        self.clients.remove(&CONTROL_CLIENT_ID);
+        if !state_only {
+            self.invalidate_stale_pastes();
+            self.dirty.clear();
+            self.frame_deadline = None;
+            self.publish_all()?;
+        }
+
+        match result {
+            Ok(result) => Ok(ControlResponse::Ok {
+                api_version: CONTROL_API_VERSION,
+                result,
+                state: self.control_state(),
+            }),
+            Err(message) => Ok(ControlResponse::Error {
+                api_version: CONTROL_API_VERSION,
+                message,
+                state: self.control_state(),
+            }),
+        }
+    }
+
+    fn apply_control(
+        &mut self,
+        command: ControlCommand,
+    ) -> std::result::Result<ControlResult, String> {
+        match command {
+            ControlCommand::State => Ok(ControlResult::State),
+            ControlCommand::CreateWorkspace { name, cwd, accent } => {
+                self.install_control_client(None, None);
+                let workspace_id = self.next_workspace_id;
+                let terminal_id = self.next_terminal_id;
+                self.create_workspace(CONTROL_CLIENT_ID, name, accent, cwd)?;
+                Ok(ControlResult::WorkspaceCreated {
+                    workspace_id,
+                    terminal_id,
+                })
+            }
+            ControlCommand::RenameWorkspace { workspace_id, name } => {
+                self.install_control_client(Some(workspace_id), None);
+                self.apply_command(
+                    CONTROL_CLIENT_ID,
+                    0,
+                    Command::RenameWorkspace { workspace_id, name },
+                )?;
+                Ok(ControlResult::WorkspaceRenamed { workspace_id })
+            }
+            ControlCommand::SetWorkspaceAccent {
+                workspace_id,
+                accent,
+            } => {
+                self.install_control_client(Some(workspace_id), None);
+                self.apply_command(
+                    CONTROL_CLIENT_ID,
+                    0,
+                    Command::SetWorkspaceAccent {
+                        workspace_id,
+                        accent,
+                    },
+                )?;
+                Ok(ControlResult::WorkspaceAccentSet { workspace_id })
+            }
+            ControlCommand::CloseWorkspace { workspace_id } => {
+                self.install_control_client(Some(workspace_id), None);
+                self.close_workspace(workspace_id)?;
+                Ok(ControlResult::WorkspaceClosed { workspace_id })
+            }
+            ControlCommand::CreateTerminal { workspace_id, cwd } => {
+                self.install_control_client(Some(workspace_id), None);
+                let terminal_id = self.next_terminal_id;
+                self.create_terminal(CONTROL_CLIENT_ID, workspace_id, cwd)?;
+                Ok(ControlResult::TerminalCreated {
+                    workspace_id,
+                    terminal_id,
+                })
+            }
+            ControlCommand::SplitPane {
+                terminal_id: target_terminal_id,
+                placement,
+                cwd,
+            } => {
+                if placement == PanePlacement::Swap {
+                    return Err("cannot split a pane with swap placement".into());
+                }
+                let (workspace_index, _) = self
+                    .terminal_location(target_terminal_id)
+                    .ok_or_else(|| format!("unknown terminal {target_terminal_id}"))?;
+                let workspace_id = self.workspaces[workspace_index].id;
+                let tab_id = self.workspaces[workspace_index]
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.layout.contains(target_terminal_id))
+                    .map(|tab| tab.id)
+                    .ok_or_else(|| format!("terminal {target_terminal_id} is not in a tab"))?;
+                self.install_control_client(Some(workspace_id), Some(target_terminal_id));
+                let terminal_id = self.next_terminal_id;
+                let direction = match placement {
+                    PanePlacement::Left | PanePlacement::Right => SplitDirection::Vertical,
+                    PanePlacement::Top | PanePlacement::Bottom => SplitDirection::Horizontal,
+                    PanePlacement::Swap => unreachable!(),
+                };
+                self.split_terminal(CONTROL_CLIENT_ID, target_terminal_id, direction, cwd)?;
+                if matches!(placement, PanePlacement::Left | PanePlacement::Top) {
+                    self.move_pane(
+                        CONTROL_CLIENT_ID,
+                        terminal_id,
+                        target_terminal_id,
+                        placement,
+                    )?;
+                }
+                Ok(ControlResult::PaneSplit {
+                    workspace_id,
+                    tab_id,
+                    target_terminal_id,
+                    terminal_id,
+                    placement,
+                })
+            }
+            ControlCommand::MovePane {
+                terminal_id,
+                target_terminal_id,
+                placement,
+            } => {
+                let (workspace_index, _) = self
+                    .terminal_location(terminal_id)
+                    .ok_or_else(|| format!("unknown terminal {terminal_id}"))?;
+                let workspace_id = self.workspaces[workspace_index].id;
+                self.install_control_client(Some(workspace_id), Some(terminal_id));
+                self.move_pane(
+                    CONTROL_CLIENT_ID,
+                    terminal_id,
+                    target_terminal_id,
+                    placement,
+                )?;
+                Ok(ControlResult::PaneMoved {
+                    terminal_id,
+                    target_terminal_id,
+                    placement,
+                })
+            }
+            ControlCommand::CloseTerminal { terminal_id } => {
+                let workspace_id = self
+                    .terminal_location(terminal_id)
+                    .map(|(workspace, _)| self.workspaces[workspace].id);
+                self.install_control_client(workspace_id, Some(terminal_id));
+                self.close_terminal(terminal_id)?;
+                Ok(ControlResult::TerminalClosed { terminal_id })
+            }
+            ControlCommand::StartShell { terminal_id } => {
+                let workspace_id = self
+                    .terminal_location(terminal_id)
+                    .map(|(workspace, _)| self.workspaces[workspace].id);
+                self.install_control_client(workspace_id, Some(terminal_id));
+                self.start_shell(terminal_id)?;
+                Ok(ControlResult::ShellStarted { terminal_id })
+            }
+        }
+    }
+
+    fn install_control_client(
+        &mut self,
+        active_workspace: Option<WorkspaceId>,
+        selected_terminal: Option<TerminalId>,
+    ) {
+        debug_assert!(!self.clients.contains_key(&CONTROL_CLIENT_ID));
+        let mut selected = self
+            .workspaces
+            .iter()
+            .map(|workspace| {
+                let terminal = workspace
+                    .tabs
+                    .first()
+                    .and_then(|tab| tab.layout.terminal_ids().first().copied());
+                (workspace.id, terminal)
+            })
+            .collect::<HashMap<_, _>>();
+        if let Some(terminal_id) = selected_terminal
+            && let Some((workspace, _)) = self.terminal_location(terminal_id)
+        {
+            selected.insert(self.workspaces[workspace].id, Some(terminal_id));
+        }
+        let active_workspace = active_workspace
+            .or_else(|| {
+                selected_terminal
+                    .and_then(|id| self.terminal_location(id))
+                    .map(|(workspace, _)| self.workspaces[workspace].id)
+            })
+            .or_else(|| self.workspaces.first().map(|workspace| workspace.id))
+            .unwrap_or(0);
+        self.clients.insert(
+            CONTROL_CLIENT_ID,
+            Client {
+                active_workspace,
+                selected,
+                dimensions: None,
+                preview: None,
+                viewports: HashMap::new(),
+                completed_screens: HashMap::new(),
+                pending_paste: None,
+                next_paste_id: 1,
+                ack: 0,
+                outbox: Arc::new(Outbox::default()),
+            },
+        );
     }
 
     fn attach(
@@ -537,7 +775,7 @@ impl Service {
                 Ok(Outcome::Requester)
             }
             Command::CreateWorkspace { name, accent } => {
-                self.create_workspace(client_id, name, accent)
+                self.create_workspace(client_id, name, accent, None)
             }
             Command::RenameWorkspace { workspace_id, name } => {
                 let index = self
@@ -610,7 +848,7 @@ impl Service {
             Command::SplitTerminal {
                 terminal_id,
                 direction,
-            } => self.split_terminal(client_id, terminal_id, direction),
+            } => self.split_terminal(client_id, terminal_id, direction, None),
             Command::MovePane {
                 terminal_id,
                 target_terminal_id,
@@ -944,6 +1182,7 @@ impl Service {
         client_id: ClientId,
         name: String,
         accent: WorkspaceAccent,
+        cwd: Option<String>,
     ) -> std::result::Result<Outcome, String> {
         if self.workspaces.len() >= MAX_WORKSPACES {
             return Err(format!("workspace limit ({MAX_WORKSPACES}) reached"));
@@ -951,7 +1190,10 @@ impl Service {
         if self.terminal_count() >= MAX_TERMINALS {
             return Err(format!("terminal limit ({MAX_TERMINALS}) reached"));
         }
-        let cwd = self.workspace_cwd(client_id, self.clients[&client_id].active_workspace);
+        let cwd = match cwd {
+            Some(cwd) => validate_cwd(Some(&cwd), &self.default_cwd)?,
+            None => self.workspace_cwd(client_id, self.clients[&client_id].active_workspace),
+        };
         let custom_name = workspace_name(&name)?;
         let workspace_id = self.take_workspace_id();
         let terminal_id = self.take_terminal_id();
@@ -1038,6 +1280,7 @@ impl Service {
         client_id: ClientId,
         terminal_id: TerminalId,
         direction: SplitDirection,
+        cwd: Option<String>,
     ) -> std::result::Result<Outcome, String> {
         if self.terminal_count() >= MAX_TERMINALS {
             return Err(format!("terminal limit ({MAX_TERMINALS}) reached"));
@@ -1076,19 +1319,22 @@ impl Service {
             ));
         }
 
-        let cwd = {
-            let terminal = &self.workspaces[workspace_index].terminals[terminal_index];
-            terminal
-                .session
-                .cwd()
-                .filter(|path| path.is_dir())
-                .or_else(|| {
-                    terminal
-                        .current_cwd
-                        .is_dir()
-                        .then(|| terminal.current_cwd.clone())
-                })
-                .unwrap_or_else(|| self.default_cwd.clone())
+        let cwd = match cwd {
+            Some(cwd) => validate_cwd(Some(&cwd), &self.default_cwd)?,
+            None => {
+                let terminal = &self.workspaces[workspace_index].terminals[terminal_index];
+                terminal
+                    .session
+                    .cwd()
+                    .filter(|path| path.is_dir())
+                    .or_else(|| {
+                        terminal
+                            .current_cwd
+                            .is_dir()
+                            .then(|| terminal.current_cwd.clone())
+                    })
+                    .unwrap_or_else(|| self.default_cwd.clone())
+            }
         };
         let new_terminal_id = self.take_terminal_id();
         let number = self.workspaces[workspace_index].next_terminal_number;
@@ -1754,6 +2000,49 @@ impl Service {
             });
         }
         Ok(())
+    }
+
+    fn control_state(&self) -> ControlState {
+        ControlState {
+            core_pid: std::process::id(),
+            default_cwd: self.default_cwd.to_string_lossy().into_owned(),
+            workspaces: self
+                .workspaces
+                .iter()
+                .map(|workspace| {
+                    let terminal = workspace
+                        .tabs
+                        .first()
+                        .and_then(|tab| tab.layout.terminal_ids().first().copied())
+                        .and_then(|id| {
+                            workspace
+                                .terminals
+                                .iter()
+                                .find(|terminal| terminal.id == id)
+                        })
+                        .or_else(|| workspace.terminals.first());
+                    let cwd = terminal.map_or(self.default_cwd.as_path(), |terminal| {
+                        terminal.current_cwd.as_path()
+                    });
+                    ControlWorkspaceInfo {
+                        id: workspace.id,
+                        name: workspace
+                            .custom_name
+                            .clone()
+                            .unwrap_or_else(|| directory_label(cwd)),
+                        custom_name: workspace.custom_name.clone(),
+                        directory: directory_path(cwd),
+                        accent: workspace.accent,
+                        terminals: workspace
+                            .terminals
+                            .iter()
+                            .map(TerminalRecord::info)
+                            .collect(),
+                        tabs: workspace.tabs.clone(),
+                    }
+                })
+                .collect(),
+        }
     }
 
     fn catalog(&self, client_id: ClientId) -> Vec<WorkspaceInfo> {

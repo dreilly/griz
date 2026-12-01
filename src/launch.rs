@@ -45,7 +45,7 @@ fn configure_bundle(command: &mut Command, home: &Path, shell: &Path) -> io::Res
     Ok(())
 }
 
-fn login_account() -> io::Result<(PathBuf, PathBuf)> {
+pub(crate) fn login_account() -> io::Result<(PathBuf, PathBuf)> {
     let mut buffer = vec![0_u8; 16 * 1024];
     loop {
         let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();

@@ -16,6 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod accents;
 #[path = "session/agents.rs"]
 mod agents;
+#[path = "session/control.rs"]
+mod control;
 #[path = "session/geometry.rs"]
 mod geometry;
 #[path = "session/images.rs"]

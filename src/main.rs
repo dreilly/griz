@@ -1,6 +1,7 @@
 //! Native Rune client. Workspaces, PTYs and terminal emulators live in griz-core.
 mod agents_ui;
 mod breakout;
+mod cli;
 mod client;
 mod command_palette;
 mod debug_ui;
@@ -8,6 +9,7 @@ mod harness_icons;
 mod input;
 mod launch;
 mod navigation_preview;
+mod onboarding;
 mod panes;
 mod settings;
 mod settings_ui;
@@ -65,6 +67,9 @@ struct State {
     prefix_waiting: bool,
     prefix_consumed: bool,
     settings_error: Option<String>,
+    onboarding: Option<onboarding::Step>,
+    cli_status: onboarding::CliStatus,
+    setup_message: Option<String>,
     shortcut_search: TextEdit,
     palette: command_palette::PaletteState,
     breakout: Option<breakout::Game>,
@@ -108,6 +113,9 @@ impl Default for State {
             prefix_waiting: false,
             prefix_consumed: false,
             settings_error: None,
+            onboarding: None,
+            cli_status: onboarding::CliStatus::default(),
+            setup_message: None,
             shortcut_search: TextEdit::new(""),
             palette: command_palette::PaletteState::default(),
             breakout: None,
@@ -125,7 +133,8 @@ impl Default for State {
 
 impl State {
     fn open_settings(&mut self, tx: &mut Tx) {
-        if self.paste_confirmation.is_some() || self.breakout.is_some() {
+        if self.onboarding.is_some() || self.paste_confirmation.is_some() || self.breakout.is_some()
+        {
             return;
         }
         terminal_mouse::cancel(self);
@@ -135,6 +144,7 @@ impl State {
         self.recording = None;
         self.prefix_recording = None;
         self.prefix_waiting = false;
+        self.cli_status = onboarding::detect();
         self.settings_open = true;
         tx.blur();
     }
@@ -541,6 +551,7 @@ impl State {
     /// in that pane. Keep generation/revision guards so a newer result survives.
     fn acknowledge_focused_agents(&mut self) {
         if !self.ready()
+            || self.onboarding.is_some()
             || self.settings_open
             || self.dialog.is_some()
             || self.paste_confirmation.is_some()
@@ -573,7 +584,7 @@ impl State {
 
     fn change(&mut self, command: Command) {
         self.prefix_waiting = false;
-        if !self.ready() || self.paste_confirmation.is_some() {
+        if self.onboarding.is_some() || !self.ready() || self.paste_confirmation.is_some() {
             return;
         }
         if matches!(&command, Command::SelectTerminal { terminal_id } if Some(*terminal_id) == self.active_terminal())
@@ -608,7 +619,8 @@ impl State {
     }
 
     fn input_blocked(&self) -> bool {
-        self.settings_open
+        self.onboarding.is_some()
+            || self.settings_open
             || self.dialog.is_some()
             || self.paste_confirmation.is_some()
             || self.palette.is_open()
@@ -673,7 +685,8 @@ impl State {
     }
 
     fn request_paste(&mut self, text: &str) -> bool {
-        if self.settings_open
+        if self.onboarding.is_some()
+            || self.settings_open
             || self.dialog.is_some()
             || self.paste_confirmation.is_some()
             || self.palette.is_open()
@@ -719,6 +732,7 @@ impl State {
 
     fn show_paste_confirmation(&mut self, confirmation: client::PasteConfirmation) {
         if !self.paste_confirmation_current(confirmation)
+            || self.onboarding.is_some()
             || self.settings_open
             || self.dialog.is_some()
             || self.palette.is_open()
@@ -896,6 +910,7 @@ impl State {
 
     fn request_close_terminal(&mut self, id: TerminalId, tx: &mut Tx) {
         if !self.ready()
+            || self.onboarding.is_some()
             || self.settings_open
             || self.dialog.is_some()
             || self.paste_confirmation.is_some()
@@ -921,7 +936,8 @@ impl State {
     }
 
     fn open_dialog(&mut self, dialog: Dialog, tx: &mut Tx) {
-        if self.settings_open
+        if self.onboarding.is_some()
+            || self.settings_open
             || self.paste_confirmation.is_some()
             || self.breakout.is_some()
             || !self.ready()
@@ -1042,6 +1058,9 @@ fn terminal_focus(state: &State, tx: &Tx) -> bool {
 fn app_shortcut(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if state.recording.is_some() || state.prefix_recording.is_some() {
         return settings_ui::record_key(state, event, tx);
+    }
+    if state.onboarding.is_some() {
+        return true;
     }
     if rune::Chord::parse("mod+comma")
         .unwrap()
@@ -1218,7 +1237,8 @@ fn on_ime(state: &mut State, event: &Ime, tx: &mut Tx) -> bool {
         state.preedit.clear();
         return true;
     }
-    if state.settings_open
+    if state.onboarding.is_some()
+        || state.settings_open
         || state.dialog.is_some()
         || state.paste_confirmation.is_some()
         || state.palette.is_open()
@@ -1268,8 +1288,20 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn main() {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if cli::handles(&args) {
+        if let Err(error) = cli::run(args) {
+            eprintln!("griz: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    run_gui(args);
+}
+
+fn run_gui(args: Vec<String>) {
     rune::prewarm_gpu();
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     let mut rune_args = Vec::new();
     let mut initial = State::default();
     while let Some(arg) = args.next() {
@@ -1303,10 +1335,19 @@ fn main() {
     if !initial.offline {
         initial.prefs = rune::prefs::Prefs::open("griz");
         (initial.settings, initial.settings_error) = Settings::from_store(&initial.prefs);
+        initial.cli_status = onboarding::detect();
+        if onboarding::needs_setup(&initial.prefs) {
+            initial.onboarding = Some(onboarding::Step::Welcome);
+        }
     }
     let spec: AppSpec<State> = AppSpec {
         scenes: &[
             ("settings", |s| s.settings_open = true),
+            ("setup", |s| {
+                s.cli_status = onboarding::detect();
+                s.setup_message = None;
+                s.onboarding = Some(onboarding::Step::Welcome);
+            }),
             ("shortcuts", |s| {
                 s.settings_open = true;
                 s.settings_page = settings_ui::Page::Shortcuts;
@@ -1333,6 +1374,7 @@ fn main() {
                 .key_equivalent("mod+comma".parse().expect("settings shortcut"))
                 .keys_first(),
         )
+        .menu_item(rune::MenuItem::new("Setup Guide…", State::open_onboarding).id("setup"))
         .titlebar(Titlebar::new(TITLEBAR_HEIGHT));
     let handle = app.handle();
     app.on_ready(move |_| {
