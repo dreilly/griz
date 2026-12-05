@@ -7,7 +7,7 @@ use griz_protocol::{
     ControlWorkspaceInfo, Event, MAX_INPUT, MAX_PANES_PER_TAB, MAX_TERMINALS, MAX_WORKSPACES,
     PaneLayout, PanePlacement, PreviewFrame, PreviewTarget, Screen, SplitDirection, TabInfo,
     TerminalFrame, TerminalId, TerminalInfo, ViewState, WorkspaceAccent, WorkspaceId,
-    WorkspaceInfo, dimensions,
+    WorkspaceInfo, dimensions, validate_terminal_command,
 };
 use griz_vt::{PasteResult, Terminal, Viewport};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -20,6 +20,11 @@ const DIRECTORY_INTERVAL: Duration = Duration::from_millis(250);
 /// Bound a broken application's synchronized-output hold. Recovery disables mode 2026
 /// through Ghostty, publishes the latest complete frame, and permits future holds.
 const RENDER_HOLD_TIMEOUT: Duration = Duration::from_secs(1);
+/// A creation command is entered once its new shell has printed something and then
+/// stayed quiet this long, or immediately on an OSC 133 prompt start.
+const COMMAND_QUIET: Duration = Duration::from_millis(200);
+/// Deliver a creation command even if the shell never prints or never goes quiet.
+const COMMAND_FALLBACK: Duration = Duration::from_millis(2500);
 const DEFAULT_SIZE: (u16, u16) = (80, 24);
 const DEFAULT_CELL_SIZE: (u16, u16) = (8, 16);
 const MAX_CELL_SIZE: u16 = 512;
@@ -71,6 +76,81 @@ fn paste_line_count(text: &str) -> u32 {
         }
     }
     lines
+}
+
+/// A command to type into a newly spawned interactive shell once it looks ready.
+///
+/// Typing before startup finishes is unreliable: rc files can read or flush stdin and
+/// prompt frameworks can redraw over early echo. Without a portable readiness signal,
+/// use the first OSC 133 prompt start when the shell provides one; otherwise wait for
+/// the shell's first output followed by a short quiet period. A bounded fallback still
+/// delivers the command to shells that print nothing or never go quiet.
+struct PendingCommand {
+    input: Vec<u8>,
+    fallback: Instant,
+    quiet: Option<Instant>,
+}
+
+impl PendingCommand {
+    fn new(command: &str, now: Instant) -> Self {
+        let mut input = Vec::with_capacity(command.len() + 1);
+        input.extend_from_slice(command.as_bytes());
+        input.push(b'\r');
+        Self {
+            input,
+            fallback: now + COMMAND_FALLBACK,
+            quiet: None,
+        }
+    }
+
+    fn output(&mut self, prompt_started: bool, now: Instant) {
+        self.quiet = Some(if prompt_started {
+            now
+        } else {
+            now + COMMAND_QUIET
+        });
+    }
+
+    fn deadline(&self) -> Instant {
+        self.quiet
+            .map_or(self.fallback, |quiet| quiet.min(self.fallback))
+    }
+}
+
+#[cfg(test)]
+mod pending_command_tests {
+    use super::*;
+
+    #[test]
+    fn waits_for_quiet_after_output_with_a_bounded_fallback() {
+        let start = Instant::now();
+        let mut pending = PendingCommand::new("pi", start);
+        assert_eq!(pending.input, b"pi\r");
+        assert_eq!(pending.deadline(), start + COMMAND_FALLBACK);
+
+        pending.output(false, start + Duration::from_millis(50));
+        assert_eq!(
+            pending.deadline(),
+            start + Duration::from_millis(50) + COMMAND_QUIET
+        );
+        // Further output extends the quiet window, never past the fallback.
+        pending.output(false, start + Duration::from_millis(400));
+        assert_eq!(
+            pending.deadline(),
+            start + Duration::from_millis(400) + COMMAND_QUIET
+        );
+        pending.output(false, start + COMMAND_FALLBACK);
+        assert_eq!(pending.deadline(), start + COMMAND_FALLBACK);
+    }
+
+    #[test]
+    fn prompt_start_delivers_immediately() {
+        let start = Instant::now();
+        let mut pending = PendingCommand::new("pi", start);
+        let prompt = start + Duration::from_millis(30);
+        pending.output(true, prompt);
+        assert_eq!(pending.deadline(), prompt);
+    }
 }
 
 #[cfg(test)]
@@ -139,6 +219,8 @@ struct TerminalRecord {
     session: Session,
     exited: Option<String>,
     agent_notifications: crate::agents::Notifications,
+    /// Creation command awaiting shell readiness; dropped on exit, close, or restart.
+    pending_command: Option<PendingCommand>,
 }
 
 impl TerminalRecord {
@@ -173,7 +255,30 @@ impl TerminalRecord {
             session,
             exited: None,
             agent_notifications: crate::agents::Notifications::default(),
+            pending_command: None,
         })
+    }
+
+    /// Must only be given a command already accepted by `validate_terminal_command`.
+    fn queue_command(&mut self, command: Option<String>) {
+        self.pending_command = command.map(|command| PendingCommand::new(&command, Instant::now()));
+    }
+
+    fn deliver_command(&mut self, pending: PendingCommand) {
+        // Delivery is asynchronous to the control reply; a shell that has already gone
+        // away or a full input queue only loses the command, never the service.
+        let result = match self.session.input() {
+            Some(input) => input
+                .try_send(pending.input)
+                .map_err(|error| error.to_string()),
+            None => Err("input is closed".into()),
+        };
+        if let Err(error) = result {
+            eprintln!(
+                "griz-core: terminal {} command not delivered: {error}",
+                self.id
+            );
+        }
     }
 
     fn info(&self) -> TerminalInfo {
@@ -291,6 +396,7 @@ impl Service {
             loop {
                 // A continuously full PTY queue must not starve hold recovery or frames.
                 self.recover_expired_render_holds();
+                self.deliver_due_commands();
                 if self
                     .frame_deadline
                     .is_some_and(|deadline| Instant::now() >= deadline)
@@ -311,6 +417,7 @@ impl Service {
                     .frame_deadline
                     .into_iter()
                     .chain(self.next_render_hold_deadline())
+                    .chain(self.next_command_deadline())
                     .chain(watch_directories.then_some(directory_deadline))
                     .min();
                 let message = if let Some(deadline) = deadline {
@@ -419,13 +526,35 @@ impl Service {
         &mut self,
         command: ControlCommand,
     ) -> std::result::Result<ControlResult, String> {
+        // Reject unusable commands before any side effect: client installation, ID
+        // allocation, shell spawning, or pane moves.
+        if let ControlCommand::CreateWorkspace {
+            command: Some(command),
+            ..
+        }
+        | ControlCommand::CreateTerminal {
+            command: Some(command),
+            ..
+        }
+        | ControlCommand::SplitPane {
+            command: Some(command),
+            ..
+        } = &command
+        {
+            validate_terminal_command(command)?;
+        }
         match command {
             ControlCommand::State => Ok(ControlResult::State),
-            ControlCommand::CreateWorkspace { name, cwd, accent } => {
+            ControlCommand::CreateWorkspace {
+                name,
+                cwd,
+                accent,
+                command,
+            } => {
                 self.install_control_client(None, None);
                 let workspace_id = self.next_workspace_id;
                 let terminal_id = self.next_terminal_id;
-                self.create_workspace(CONTROL_CLIENT_ID, name, accent, cwd)?;
+                self.create_workspace(CONTROL_CLIENT_ID, name, accent, cwd, command)?;
                 Ok(ControlResult::WorkspaceCreated {
                     workspace_id,
                     terminal_id,
@@ -460,10 +589,14 @@ impl Service {
                 self.close_workspace(workspace_id)?;
                 Ok(ControlResult::WorkspaceClosed { workspace_id })
             }
-            ControlCommand::CreateTerminal { workspace_id, cwd } => {
+            ControlCommand::CreateTerminal {
+                workspace_id,
+                cwd,
+                command,
+            } => {
                 self.install_control_client(Some(workspace_id), None);
                 let terminal_id = self.next_terminal_id;
-                self.create_terminal(CONTROL_CLIENT_ID, workspace_id, cwd)?;
+                self.create_terminal(CONTROL_CLIENT_ID, workspace_id, cwd, command)?;
                 Ok(ControlResult::TerminalCreated {
                     workspace_id,
                     terminal_id,
@@ -473,6 +606,7 @@ impl Service {
                 terminal_id: target_terminal_id,
                 placement,
                 cwd,
+                command,
             } => {
                 if placement == PanePlacement::Swap {
                     return Err("cannot split a pane with swap placement".into());
@@ -494,7 +628,13 @@ impl Service {
                     PanePlacement::Top | PanePlacement::Bottom => SplitDirection::Horizontal,
                     PanePlacement::Swap => unreachable!(),
                 };
-                self.split_terminal(CONTROL_CLIENT_ID, target_terminal_id, direction, cwd)?;
+                self.split_terminal(
+                    CONTROL_CLIENT_ID,
+                    target_terminal_id,
+                    direction,
+                    cwd,
+                    command,
+                )?;
                 if matches!(placement, PanePlacement::Left | PanePlacement::Top) {
                     self.move_pane(
                         CONTROL_CLIENT_ID,
@@ -775,7 +915,7 @@ impl Service {
                 Ok(Outcome::Requester)
             }
             Command::CreateWorkspace { name, accent } => {
-                self.create_workspace(client_id, name, accent, None)
+                self.create_workspace(client_id, name, accent, None, None)
             }
             Command::RenameWorkspace { workspace_id, name } => {
                 let index = self
@@ -821,7 +961,7 @@ impl Service {
                 Ok(Outcome::Requester)
             }
             Command::CreateTerminal { workspace_id, cwd } => {
-                self.create_terminal(client_id, workspace_id, cwd)
+                self.create_terminal(client_id, workspace_id, cwd, None)
             }
             Command::SelectTerminal { terminal_id } => {
                 let (workspace_index, _) = self
@@ -848,7 +988,7 @@ impl Service {
             Command::SplitTerminal {
                 terminal_id,
                 direction,
-            } => self.split_terminal(client_id, terminal_id, direction, None),
+            } => self.split_terminal(client_id, terminal_id, direction, None, None),
             Command::MovePane {
                 terminal_id,
                 target_terminal_id,
@@ -1183,7 +1323,11 @@ impl Service {
         name: String,
         accent: WorkspaceAccent,
         cwd: Option<String>,
+        command: Option<String>,
     ) -> std::result::Result<Outcome, String> {
+        if let Some(command) = &command {
+            validate_terminal_command(command)?;
+        }
         if self.workspaces.len() >= MAX_WORKSPACES {
             return Err(format!("workspace limit ({MAX_WORKSPACES}) reached"));
         }
@@ -1198,7 +1342,7 @@ impl Service {
         let workspace_id = self.take_workspace_id();
         let terminal_id = self.take_terminal_id();
         let grid = self.clients[&client_id].dimensions.unwrap_or(DEFAULT_SIZE);
-        let terminal = TerminalRecord::spawn(
+        let mut terminal = TerminalRecord::spawn(
             terminal_id,
             "Terminal 1".into(),
             cwd,
@@ -1208,6 +1352,7 @@ impl Service {
             self.tx.clone(),
         )
         .map_err(|error| format!("cannot create workspace: {error}"))?;
+        terminal.queue_command(command);
         self.workspaces.push(Workspace {
             id: workspace_id,
             custom_name,
@@ -1234,7 +1379,11 @@ impl Service {
         client_id: ClientId,
         workspace_id: WorkspaceId,
         cwd: Option<String>,
+        command: Option<String>,
     ) -> std::result::Result<Outcome, String> {
+        if let Some(command) = &command {
+            validate_terminal_command(command)?;
+        }
         if self.terminal_count() >= MAX_TERMINALS {
             return Err(format!("terminal limit ({MAX_TERMINALS}) reached"));
         }
@@ -1247,7 +1396,7 @@ impl Service {
         let terminal_id = self.take_terminal_id();
         let number = self.workspaces[workspace_index].next_terminal_number;
         let grid = self.clients[&client_id].dimensions.unwrap_or(DEFAULT_SIZE);
-        let terminal = TerminalRecord::spawn(
+        let mut terminal = TerminalRecord::spawn(
             terminal_id,
             format!("Terminal {number}"),
             cwd,
@@ -1257,6 +1406,7 @@ impl Service {
             self.tx.clone(),
         )
         .map_err(|error| format!("cannot create terminal: {error}"))?;
+        terminal.queue_command(command);
         let workspace = &mut self.workspaces[workspace_index];
         workspace.terminals.push(terminal);
         workspace.tabs.push(TabInfo {
@@ -1281,7 +1431,11 @@ impl Service {
         terminal_id: TerminalId,
         direction: SplitDirection,
         cwd: Option<String>,
+        command: Option<String>,
     ) -> std::result::Result<Outcome, String> {
+        if let Some(command) = &command {
+            validate_terminal_command(command)?;
+        }
         if self.terminal_count() >= MAX_TERMINALS {
             return Err(format!("terminal limit ({MAX_TERMINALS}) reached"));
         }
@@ -1338,7 +1492,7 @@ impl Service {
         };
         let new_terminal_id = self.take_terminal_id();
         let number = self.workspaces[workspace_index].next_terminal_number;
-        let terminal = TerminalRecord::spawn(
+        let mut terminal = TerminalRecord::spawn(
             new_terminal_id,
             format!("Terminal {number}"),
             cwd,
@@ -1348,6 +1502,7 @@ impl Service {
             self.tx.clone(),
         )
         .map_err(|error| format!("cannot split terminal: {error}"))?;
+        terminal.queue_command(command);
         let workspace = &mut self.workspaces[workspace_index];
         if !split_layout(
             &mut workspace.tabs[tab_index].layout,
@@ -1629,6 +1784,10 @@ impl Service {
                     }
                 }
             }
+            let prompt_started = terminal.vt.take_prompt_started();
+            if let Some(pending) = &mut terminal.pending_command {
+                pending.output(prompt_started, Instant::now());
+            }
             let catalog_changed = terminal.vt.take_program_status_changed();
             if catalog_changed {
                 terminal
@@ -1675,6 +1834,7 @@ impl Service {
             return Ok(());
         }
         terminal.exited = Some(status);
+        terminal.pending_command = None;
         if terminal.vt.render_held()
             && let Err(error) = terminal.vt.end_render_hold()
         {
@@ -1803,6 +1963,31 @@ impl Service {
             self.frame_deadline
                 .map_or(deadline, |old| old.min(deadline)),
         );
+    }
+
+    fn next_command_deadline(&self) -> Option<Instant> {
+        self.workspaces
+            .iter()
+            .flat_map(|workspace| &workspace.terminals)
+            .filter_map(|terminal| terminal.pending_command.as_ref())
+            .map(PendingCommand::deadline)
+            .min()
+    }
+
+    fn deliver_due_commands(&mut self) {
+        let now = Instant::now();
+        for terminal in self
+            .workspaces
+            .iter_mut()
+            .flat_map(|workspace| &mut workspace.terminals)
+        {
+            if let Some(pending) = terminal
+                .pending_command
+                .take_if(|pending| pending.deadline() <= now)
+            {
+                terminal.deliver_command(pending);
+            }
+        }
     }
 
     fn next_render_hold_deadline(&self) -> Option<Instant> {

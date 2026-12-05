@@ -394,6 +394,12 @@ impl Terminal {
         self.statuses.take_changed()
     }
 
+    /// Whether a shell-integration prompt start (OSC 133;A) was parsed since the
+    /// last call. Shells without prompt integration never report one.
+    pub fn take_prompt_started(&mut self) -> bool {
+        self.statuses.take_prompt_started()
+    }
+
     /// Drop transient reports on PTY process exit; retain done/error results.
     pub fn program_exited(&mut self) {
         self.statuses.expire_transient();

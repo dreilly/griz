@@ -18,6 +18,10 @@ are still your own.
    Settings → Privacy & Security → Open Anyway** and confirm. Do not disable
    Gatekeeper globally. If approval is unavailable or macOS reports malware or
    a damaged app, contact the sender rather than removing security protections.
+4. To install the `griz` command, open **Griz → Setup Guide…** (or **Settings →
+   Command line**) and choose **Install command**. The installer creates
+   `~/.local/bin/griz` as a symlink to the app in Applications and can add that
+   directory to your shell's PATH.
 
 The release targets macOS 13 or newer, but the deployment target is not a promise
 that every version has been tested. Include your exact macOS version in feedback.
@@ -66,6 +70,17 @@ There is no update server. You will receive another zip when a new build is read
 2. Quit every Griz window/app instance.
 3. Run the `griz-core --stop` command above using the **old app**, before replacing it.
 4. Replace Griz.app in Applications with the new copy, then reopen it.
+5. If `~/.local/bin/griz` already points to
+   `/Applications/Griz.app/Contents/MacOS/griz`, it automatically follows the
+   replaced app and does not need reinstalling. Verify with:
+
+   ```sh
+   readlink ~/.local/bin/griz
+   griz --help
+   ```
+
+   If it points to an old app elsewhere, remove or rename that symlink, then use
+   **Griz → Setup Guide… → Install command** again.
 
 Do not mix a new GUI with a still-running old core: the protocol is pre-release
 and versions need to match. GUI preferences normally survive replacement.

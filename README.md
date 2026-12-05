@@ -43,14 +43,18 @@ terminal service when given a subcommand:
 ```sh
 griz state
 griz workspace create api --cwd "$PWD" --accent purple
-griz pane split 2 --direction right --cwd "$PWD/web"
+griz terminal create 2 --cwd "$PWD/worker" -- pi
+griz pane split 2 --direction right --cwd "$PWD/web" -- pi --prompt "work on the web app"
 griz pane move 3 --target 2 --placement bottom
 griz terminal close 3
 ```
 
-Add `--json` to any command for structured results and a screen-free workspace
-catalog suitable for scripts and coding agents. Run `griz --help` for the complete
-command list. CLI mutations update every connected Griz window; window-local focus,
+Workspace, tab, and pane creation can take a command after `--`; Griz safely enters
+that command in the new terminal, so agents can create panes that immediately run
+`pi` or another tool. Add `--json` before `--` for structured results and a
+screen-free workspace catalog suitable for scripts and coding agents. Run
+`griz --help` for the complete command list. CLI mutations update every connected
+Griz window; window-local focus,
 zoom, sidebar state, and split ratios are not part of the control API yet.
 
 On first launch, Griz offers an optional setup guide that can install

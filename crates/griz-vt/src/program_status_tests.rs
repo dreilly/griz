@@ -103,6 +103,17 @@ fn full_replacement_hierarchy_clear_reset_and_prompt_lifetimes() {
 }
 
 #[test]
+fn prompt_start_is_reported_once_per_osc_133_prompt() {
+    let mut vt = Terminal::new(80, 24).unwrap();
+    assert!(!vt.take_prompt_started());
+    vt.write(b"rc output\r\n\x1b]133;B\x07");
+    assert!(!vt.take_prompt_started());
+    vt.write(b"\x1b]133;A\x07griz$ ");
+    assert!(vt.take_prompt_started());
+    assert!(!vt.take_prompt_started());
+}
+
+#[test]
 fn malformed_unknown_and_oversize_reports_do_not_mutate_records() {
     let mut vt = Terminal::new(80, 24).unwrap();
     report(&mut vt, "state=working:app=valid");

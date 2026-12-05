@@ -19,7 +19,7 @@ pub const MAX_TERMINALS: usize = 64;
 /// Bound frames per tab; a client view includes the active tab and, optionally, one preview tab.
 pub const MAX_PANES_PER_TAB: usize = 8;
 /// Version of the catalog-only, one-shot control API used by `griz` CLI commands.
-pub const CONTROL_API_VERSION: u16 = 1;
+pub const CONTROL_API_VERSION: u16 = 2;
 pub type WorkspaceId = u64;
 pub type TerminalId = u64;
 
@@ -550,6 +550,7 @@ pub enum ControlCommand {
         name: String,
         cwd: Option<String>,
         accent: WorkspaceAccent,
+        command: Option<String>,
     },
     RenameWorkspace {
         workspace_id: WorkspaceId,
@@ -565,11 +566,13 @@ pub enum ControlCommand {
     CreateTerminal {
         workspace_id: WorkspaceId,
         cwd: Option<String>,
+        command: Option<String>,
     },
     SplitPane {
         terminal_id: TerminalId,
         placement: PanePlacement,
         cwd: Option<String>,
+        command: Option<String>,
     },
     MovePane {
         terminal_id: TerminalId,
@@ -886,6 +889,30 @@ pub fn send(w: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     w.write_all(&bytes)
 }
 
+/// Validate a command that will be typed, followed by a carriage return, into a new
+/// terminal's interactive shell. Control characters are rejected rather than escaped:
+/// C0 controls and DEL are interpreted by the tty line discipline or line editor
+/// (^C, ^D, ^U, newline, ESC sequences) and C1 controls can act as terminal escapes.
+pub fn validate_terminal_command(command: &str) -> Result<(), String> {
+    if command.trim().is_empty() {
+        return Err("terminal command is empty".into());
+    }
+    if let Some(character) = command.chars().find(|character| character.is_control()) {
+        return Err(format!(
+            "terminal command contains control character U+{:04X}; control characters \
+             (including newlines and tabs) cannot be entered safely",
+            u32::from(character)
+        ));
+    }
+    if command.len() + 1 > MAX_INPUT {
+        return Err(format!(
+            "terminal command exceeds {} UTF-8 bytes",
+            MAX_INPUT - 1
+        ));
+    }
+    Ok(())
+}
+
 pub fn dimensions(cols: u16, rows: u16) -> (u16, u16) {
     (cols.clamp(2, MAX_COLS), rows.clamp(2, MAX_ROWS))
 }
@@ -902,6 +929,26 @@ pub fn socket_path() -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_commands_reject_empty_oversized_and_control_characters() {
+        assert!(validate_terminal_command("pi --prompt 'review this'").is_ok());
+        assert!(validate_terminal_command("echo 'é ✓'").is_ok());
+        assert!(validate_terminal_command("").is_err());
+        assert!(validate_terminal_command("   ").is_err());
+        for control in [
+            '\0', '\t', '\n', '\r', '\x03', '\x04', '\x15', '\x1b', '\x7f',
+        ] {
+            let error = validate_terminal_command(&format!("echo a{control}b")).unwrap_err();
+            assert!(error.contains("control character"), "{error}");
+        }
+        for control in ['\u{80}', '\u{9b}', '\u{9f}'] {
+            assert!(validate_terminal_command(&format!("echo {control}")).is_err());
+        }
+        assert!(validate_terminal_command(&"a".repeat(MAX_INPUT - 1)).is_ok());
+        assert!(validate_terminal_command(&"a".repeat(MAX_INPUT)).is_err());
+    }
+
     #[test]
     fn round_trip() {
         let mut bytes = Vec::new();

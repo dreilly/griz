@@ -31,6 +31,8 @@ pub(crate) struct Records {
     pub records: Vec<ProgramStatusRecord>,
     revision: u64,
     changed: bool,
+    /// Set by an OSC 133;A prompt start; consumed by the host.
+    prompt_started: bool,
 }
 
 impl Records {
@@ -72,6 +74,10 @@ impl Records {
 
     pub fn take_changed(&mut self) -> bool {
         std::mem::take(&mut self.changed)
+    }
+
+    pub fn take_prompt_started(&mut self) -> bool {
+        std::mem::take(&mut self.prompt_started)
     }
 }
 
@@ -119,5 +125,7 @@ pub(crate) extern "C" fn report(userdata: *mut c_void, raw: *const RawReport) {
 
 pub(crate) extern "C" fn prompt(userdata: *mut c_void) {
     // SAFETY: the same stable, Terminal-owned Box as the report callback.
-    unsafe { &mut *userdata.cast::<Records>() }.expire_transient();
+    let records = unsafe { &mut *userdata.cast::<Records>() };
+    records.prompt_started = true;
+    records.expire_transient();
 }

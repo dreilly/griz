@@ -324,8 +324,8 @@ griz state
 griz workspace create api --cwd "$PWD" --accent purple
 griz workspace rename 2 "API work"
 griz workspace accent 2 orange
-griz terminal create 2 --cwd "$PWD/worker"
-griz pane split 2 --direction right --cwd "$PWD/web"
+griz terminal create 2 --cwd "$PWD/worker" -- pi
+griz pane split 2 --direction right --cwd "$PWD/web" -- pi --prompt "work on the web app"
 griz pane move 4 --target 2 --placement bottom
 griz terminal restart 4
 griz terminal close 4
@@ -338,8 +338,22 @@ Directions are `left`, `right`, `top`, and `bottom`; pane moves also accept `swa
 Paths are resolved before being sent to the service and must identify existing
 directories.
 
-Add `--json` anywhere in a command for a versioned response containing both the
-operation result and the latest catalog. Created workspace and terminal IDs are
+The three creation commands accept an executable and arguments after `--`. Griz
+shell-quotes those arguments and enters the resulting command in the new terminal's
+interactive login shell once the shell has finished starting up, so the shell stays
+open afterwards and the command appears in its history. Arguments containing control
+characters, such as newlines or tabs, are rejected. This lets a script or coding agent
+create a workspace, tab, or pane that immediately starts another tool:
+
+```sh
+griz workspace create reviewers -- pi --prompt "review the current changes"
+griz terminal create 2 -- pi
+griz pane split 3 --direction bottom -- pi --prompt "run the test suite"
+```
+
+Put Griz options such as `--json` before the separator; options after `--` belong to
+the child command. Add `--json` to a command for a versioned response containing
+both the operation result and the latest catalog. Created workspace and terminal IDs are
 returned directly rather than inferred from a later snapshot:
 
 ```sh
