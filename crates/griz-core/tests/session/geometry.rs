@@ -238,3 +238,84 @@ fn previews_hidden_panes_and_invalid_cell_sizes_cannot_set_geometry() {
     );
     assert_eq!(screen_geometry(&ack(&mut stream, 7)), (80, 24, 8, 16));
 }
+
+#[test]
+fn previews_and_hidden_panes_cannot_be_resized() {
+    let service = Service::start();
+    let mut stream = service.attach(80, 24);
+    let initial = next_view(&mut stream);
+    let workspace_id = initial.active_workspace;
+    let first_id = initial.active_terminal.unwrap();
+
+    command(
+        &mut stream,
+        1,
+        CoreCommand::CreateTerminal {
+            workspace_id,
+            cwd: None,
+        },
+    );
+    let second_id = ack(&mut stream, 1).active_terminal.unwrap();
+    command(
+        &mut stream,
+        2,
+        CoreCommand::SelectTerminal {
+            terminal_id: first_id,
+        },
+    );
+    ack(&mut stream, 2);
+    command(
+        &mut stream,
+        3,
+        CoreCommand::SetPreview {
+            target: Some(PreviewTarget::Terminal {
+                workspace_id,
+                terminal_id: second_id,
+            }),
+        },
+    );
+    ack(&mut stream, 3);
+    // Neither a previewed tab nor a plain hidden tab may be resized by this client.
+    for serial in [4, 6] {
+        command(
+            &mut stream,
+            serial,
+            CoreCommand::Resize {
+                terminal_id: second_id,
+                cols: 41,
+                rows: 13,
+            },
+        );
+        until(
+            &mut stream,
+            |event| matches!(event, Event::Error { serial: Some(found), message } if *found == serial && message.contains("live layout")),
+        );
+        ack(&mut stream, serial);
+        if serial == 4 {
+            command(&mut stream, 5, CoreCommand::SetPreview { target: None });
+            ack(&mut stream, 5);
+        }
+    }
+
+    // A visible pane still resizes.
+    command(
+        &mut stream,
+        7,
+        CoreCommand::Resize {
+            terminal_id: first_id,
+            cols: 90,
+            rows: 30,
+        },
+    );
+    assert_eq!(screen_geometry(&ack(&mut stream, 7)), (90, 30, 8, 16));
+
+    // Selecting the hidden tab applies this client's size, not the rejected one.
+    command(
+        &mut stream,
+        8,
+        CoreCommand::SelectTerminal {
+            terminal_id: second_id,
+        },
+    );
+    assert_eq!(screen_geometry(&ack(&mut stream, 8)), (90, 30, 8, 16));
+}

@@ -14,6 +14,11 @@ pub const MAX_INPUT: usize = 256 * 1024;
 pub const MAX_KEY_TEXT: usize = 4 * 1024;
 pub const MAX_COLS: u16 = 300;
 pub const MAX_ROWS: u16 = 120;
+/// Largest accepted terminal cell dimension in pixels, for geometry and mouse events.
+pub const MAX_CELL_SIZE: u16 = 512;
+/// Largest accepted mouse position: the far edge of a maximal grid of maximal cells.
+pub const MAX_MOUSE_X: f32 = MAX_COLS as f32 * MAX_CELL_SIZE as f32;
+pub const MAX_MOUSE_Y: f32 = MAX_ROWS as f32 * MAX_CELL_SIZE as f32;
 pub const MAX_WORKSPACES: usize = 16;
 pub const MAX_TERMINALS: usize = 64;
 /// Bound frames per tab; a client view includes the active tab and, optionally, one preview tab.
@@ -235,6 +240,26 @@ pub struct MouseInput {
     pub shift: bool,
     pub alt: bool,
     pub ctrl: bool,
+}
+
+impl MouseInput {
+    /// Reject geometry no client can produce before it reaches the FFI encoder.
+    /// Clients clamp positions to the pane origin; positions past a pane's far edge
+    /// (e.g. while dragging outside it) remain valid up to a maximal grid's extent.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.x.is_finite() || !self.y.is_finite() {
+            return Err("mouse position is not finite");
+        }
+        if !(0.0..=MAX_MOUSE_X).contains(&self.x) || !(0.0..=MAX_MOUSE_Y).contains(&self.y) {
+            return Err("mouse position is outside the terminal coordinate range");
+        }
+        if !(1..=MAX_CELL_SIZE).contains(&self.cell_width)
+            || !(1..=MAX_CELL_SIZE).contains(&self.cell_height)
+        {
+            return Err("mouse cell size is outside 1-512 pixels");
+        }
+        Ok(())
+    }
 }
 
 /// Key actions Rune exposes to its logical key handler. Releases are not synthesized.
@@ -1085,6 +1110,67 @@ mod tests {
         oversized.key = TerminalKey::Character;
         oversized.text = "x".repeat(MAX_KEY_TEXT + 1);
         assert!(oversized.validate().is_err());
+    }
+
+    #[test]
+    fn mouse_input_geometry_is_validated() {
+        let event = MouseInput {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            x: 12.5,
+            y: 0.0,
+            cell_width: 8,
+            cell_height: 16,
+            shift: false,
+            alt: false,
+            ctrl: false,
+        };
+        event.validate().unwrap();
+        let edge = MouseInput {
+            x: MAX_MOUSE_X,
+            y: MAX_MOUSE_Y,
+            cell_width: MAX_CELL_SIZE,
+            cell_height: 1,
+            ..event.clone()
+        };
+        edge.validate().unwrap();
+        let invalid = [
+            MouseInput {
+                x: f32::NAN,
+                ..event.clone()
+            },
+            MouseInput {
+                y: f32::INFINITY,
+                ..event.clone()
+            },
+            MouseInput {
+                x: -1.0,
+                ..event.clone()
+            },
+            MouseInput {
+                y: MAX_MOUSE_Y + 1.0,
+                ..event.clone()
+            },
+            MouseInput {
+                x: MAX_MOUSE_X * 2.0,
+                ..event.clone()
+            },
+            MouseInput {
+                cell_width: 0,
+                ..event.clone()
+            },
+            MouseInput {
+                cell_height: 0,
+                ..event.clone()
+            },
+            MouseInput {
+                cell_height: MAX_CELL_SIZE + 1,
+                ..event.clone()
+            },
+        ];
+        for event in invalid {
+            assert!(event.validate().is_err(), "{event:?}");
+        }
     }
 
     #[test]

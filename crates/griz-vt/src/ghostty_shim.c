@@ -1,5 +1,6 @@
 #include <ghostty/vt.h>
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -107,6 +108,7 @@ struct GrizVt {
     size_t responses_cap;
     GhosttyResult responses_error;
     bool fail_next_capture_allocation;
+    bool fail_snapshots;
     bool render_held;
     void (*program_status)(void*, const GhosttyTerminalProgramStatus*);
     void (*prompt_start)(void*);
@@ -621,6 +623,10 @@ int griz_vt_mouse_input(
     }
     *out_data = NULL;
     *out_len = 0;
+    // Zero cells would produce a zero-sized encoder screen and divide-by-zero positions.
+    if (cell_width == 0 || cell_height == 0 || !isfinite(x) || !isfinite(y)) {
+        return GHOSTTY_INVALID_VALUE;
+    }
 
     GhosttyMouseAction ghostty_action;
     switch (action) {
@@ -1154,24 +1160,32 @@ static int griz_snapshot_reserve_image_placements(
     return GHOSTTY_SUCCESS;
 }
 
+/// Finds or records the image a placement references. `*out_found` is false when the
+/// image cannot be described (missing, stale generation, or unreadable metadata); the
+/// snapshot is unchanged and the caller skips only that placement. Image data comes
+/// from untrusted PTY output, so such a placement must not fail the whole screen.
+/// Only allocation failure is returned as an error.
 static int griz_snapshot_image(
     struct GrizVtSnapshot* snapshot,
     GhosttyKittyGraphics graphics,
     uint32_t id,
     uint64_t generation,
-    size_t* out_index
+    size_t* out_index,
+    bool* out_found
 ) {
+    *out_found = false;
     for (size_t i = 0; i < snapshot->images_len; i++) {
         if (snapshot->images[i].id == id &&
             snapshot->images[i].generation == generation) {
             *out_index = i;
+            *out_found = true;
             return GHOSTTY_SUCCESS;
         }
     }
 
     GhosttyKittyGraphicsImage image = ghostty_kitty_graphics_image(graphics, id);
     if (image == NULL) {
-        return GHOSTTY_INVALID_VALUE;
+        return GHOSTTY_SUCCESS;
     }
     struct GrizVtImage captured = {0};
     GhosttyKittyImageFormat format = GHOSTTY_KITTY_IMAGE_FORMAT_RGBA;
@@ -1216,12 +1230,10 @@ static int griz_snapshot_image(
             &pixels
         );
     }
-    if (result != GHOSTTY_SUCCESS) {
-        return result;
-    }
-    if (captured.id != id || captured.generation != generation ||
+    if (result != GHOSTTY_SUCCESS ||
+        captured.id != id || captured.generation != generation ||
         (pixels.len != 0 && pixels.ptr == NULL)) {
-        return GHOSTTY_INVALID_VALUE;
+        return GHOSTTY_SUCCESS;
     }
     captured.format = (uint8_t)format;
     captured.pixels = pixels.ptr;
@@ -1235,6 +1247,7 @@ static int griz_snapshot_image(
     snapshot->images[index] = captured;
     snapshot->images_len++;
     *out_index = index;
+    *out_found = true;
     return GHOSTTY_SUCCESS;
 }
 
@@ -1355,14 +1368,17 @@ static int griz_snapshot_images(
         if (result != GHOSTTY_SUCCESS) return result;
 
         placement.layer = (uint8_t)layer;
+        bool found = false;
         result = griz_snapshot_image(
             snapshot,
             graphics,
             id,
             generation,
-            &placement.image_index
+            &placement.image_index,
+            &found
         );
         if (result != GHOSTTY_SUCCESS) return result;
+        if (!found) continue;
         result = griz_snapshot_reserve_image_placements(
             snapshot,
             snapshot->image_placements_len + 1
@@ -1391,6 +1407,9 @@ int griz_vt_snapshot(struct GrizVt* vt, struct GrizVtSnapshot** out) {
         return GHOSTTY_INVALID_VALUE;
     }
     *out = NULL;
+    if (vt->fail_snapshots) {
+        return GHOSTTY_OUT_OF_MEMORY;
+    }
 
     GhosttyResult result = ghostty_render_state_update(vt->render_state, vt->terminal);
     if (result != GHOSTTY_SUCCESS) {
@@ -1701,6 +1720,12 @@ int griz_vt_take_responses(struct GrizVt* vt, uint8_t** data, size_t* len) {
 void griz_vt_fail_next_capture_allocation(struct GrizVt* vt) {
     if (vt != NULL) {
         vt->fail_next_capture_allocation = true;
+    }
+}
+
+void griz_vt_set_fail_snapshots(struct GrizVt* vt, uint8_t fail) {
+    if (vt != NULL) {
+        vt->fail_snapshots = fail != 0;
     }
 }
 

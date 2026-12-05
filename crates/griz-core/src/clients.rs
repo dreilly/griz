@@ -71,6 +71,18 @@ impl Outbox {
         self.changed.notify_one();
     }
 
+    /// Take the latest replaceable view, if any, without blocking.
+    #[cfg(test)]
+    pub fn take_view(&self) -> Option<Event> {
+        let view = self.pending.lock().unwrap().view.take()?;
+        Some(Arc::unwrap_or_clone(view))
+    }
+
+    #[cfg(test)]
+    pub fn is_stopping(&self) -> bool {
+        self.pending.lock().unwrap().stopping
+    }
+
     fn close(&self) {
         let mut pending = self.pending.lock().unwrap();
         pending.closed = true;

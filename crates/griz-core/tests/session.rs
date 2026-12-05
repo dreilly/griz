@@ -85,7 +85,9 @@ impl Service {
         let mut service = Self { process, dir, path };
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if service.path.exists() {
+            // The socket file appears at bind, before the listener accepts; a
+            // completed connection proves readiness. The probe client detaches at once.
+            if service.path.exists() && UnixStream::connect(&service.path).is_ok() {
                 return service;
             }
             assert!(

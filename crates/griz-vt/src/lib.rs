@@ -251,6 +251,8 @@ unsafe extern "C" {
     fn griz_vt_take_responses(vt: *mut GrizVt, data: *mut *mut u8, len: *mut usize) -> c_int;
     #[cfg(test)]
     fn griz_vt_fail_next_capture_allocation(vt: *mut GrizVt);
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn griz_vt_set_fail_snapshots(vt: *mut GrizVt, fail: u8);
     fn griz_vt_bytes_free(data: *mut u8);
 }
 
@@ -447,6 +449,10 @@ impl Terminal {
     /// tracking and output-format modes. An event ignored by those modes
     /// returns an empty byte vector.
     pub fn mouse_input(&mut self, event: &MouseInput) -> Result<Vec<u8>, Error> {
+        event.validate().map_err(|_| Error {
+            operation: "validate mouse input",
+            code: INVALID_VALUE,
+        })?;
         let action = match event.action {
             MouseAction::Press => 0,
             MouseAction::Release => 1,
@@ -679,6 +685,14 @@ impl Terminal {
     fn fail_next_capture_allocation(&mut self) {
         // SAFETY: the terminal handle is live; this only arms a deterministic shim test hook.
         unsafe { griz_vt_fail_next_capture_allocation(self.raw.as_ptr()) }
+    }
+
+    /// Test hook: while set, every screen capture fails as if out of memory.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_fail_snapshots(&mut self, fail: bool) {
+        // SAFETY: the terminal handle is live; this only toggles a shim test hook.
+        unsafe { griz_vt_set_fail_snapshots(self.raw.as_ptr(), fail.into()) }
     }
 }
 
@@ -1972,7 +1986,8 @@ mod tests {
         let mut event = mouse(MouseAction::Press, Some(MouseButton::Left), 0.0, 0.0);
         event.cell_width = 0;
         let error = terminal.mouse_input(&event).unwrap_err();
-        assert_eq!(error.operation(), "encode mouse input");
+        // Rejected by protocol validation before reaching Ghostty's encoder.
+        assert_eq!(error.operation(), "validate mouse input");
     }
 
     #[test]
@@ -2114,5 +2129,73 @@ mod tests {
         assert_eq!(error.code(), OUT_OF_MEMORY);
         assert_eq!(error.operation(), "encode paste");
         assert!(terminal.take_responses().unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_mouse_geometry_is_rejected_before_and_inside_the_shim() {
+        let mut terminal = Terminal::new(80, 24).unwrap();
+        terminal.write(b"\x1b[?1000h\x1b[?1006h");
+        let valid = mouse(MouseAction::Press, Some(MouseButton::Left), 8.0, 16.0);
+        assert_eq!(terminal.mouse_input(&valid).unwrap(), b"\x1b[<0;2;2M");
+        for invalid in [
+            MouseInput {
+                cell_width: 0,
+                ..valid.clone()
+            },
+            MouseInput {
+                cell_height: 0,
+                ..valid.clone()
+            },
+            MouseInput {
+                x: f32::NAN,
+                ..valid.clone()
+            },
+            MouseInput {
+                y: -4.0,
+                ..valid.clone()
+            },
+        ] {
+            let error = terminal.mouse_input(&invalid).unwrap_err();
+            assert_eq!(error.operation(), "validate mouse input");
+            assert_eq!(error.code(), INVALID_VALUE);
+        }
+
+        // The shim independently refuses geometry Rust validation would have caught.
+        for (x, cell_width, cell_height) in [(8.0, 0, 16), (8.0, 8, 0), (f32::INFINITY, 8, 16)] {
+            let mut data = std::ptr::null_mut();
+            let mut len = 0;
+            // SAFETY: the terminal handle and out pointers are valid for this call.
+            let code = unsafe {
+                griz_vt_mouse_input(
+                    terminal.raw.as_ptr(),
+                    0,
+                    0,
+                    x,
+                    16.0,
+                    cell_width,
+                    cell_height,
+                    0,
+                    0,
+                    0,
+                    &mut data,
+                    &mut len,
+                )
+            };
+            assert_eq!(code, INVALID_VALUE);
+            assert!(data.is_null());
+            assert_eq!(len, 0);
+        }
+        assert_eq!(terminal.mouse_input(&valid).unwrap(), b"\x1b[<0;2;2M");
+    }
+
+    #[test]
+    fn snapshot_failure_hook_fails_captures_until_cleared() {
+        let mut terminal = Terminal::new(8, 2).unwrap();
+        terminal.write(b"ok");
+        terminal.set_fail_snapshots(true);
+        assert_eq!(terminal.screen().unwrap_err().code(), OUT_OF_MEMORY);
+        assert!(terminal.screen_at(&Viewport::default()).is_err());
+        terminal.set_fail_snapshots(false);
+        assert_eq!(terminal.screen().unwrap().cells[0][0].text, "o");
     }
 }

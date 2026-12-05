@@ -4,9 +4,9 @@ use crate::validation::{directory_label, directory_path, validate_cwd, workspace
 use crate::{ClientId, Message};
 use griz_protocol::{
     CONTROL_API_VERSION, Command, ControlCommand, ControlResponse, ControlResult, ControlState,
-    ControlWorkspaceInfo, Event, MAX_INPUT, MAX_PANES_PER_TAB, MAX_TERMINALS, MAX_WORKSPACES,
-    PaneLayout, PanePlacement, PreviewFrame, PreviewTarget, Screen, SplitDirection, TabInfo,
-    TerminalFrame, TerminalId, TerminalInfo, ViewState, WorkspaceAccent, WorkspaceId,
+    ControlWorkspaceInfo, Event, MAX_CELL_SIZE, MAX_INPUT, MAX_PANES_PER_TAB, MAX_TERMINALS,
+    MAX_WORKSPACES, PaneLayout, PanePlacement, PreviewFrame, PreviewTarget, Screen, SplitDirection,
+    TabInfo, TerminalFrame, TerminalId, TerminalInfo, ViewState, WorkspaceAccent, WorkspaceId,
     WorkspaceInfo, dimensions, validate_terminal_command,
 };
 use griz_vt::{PasteResult, Terminal, Viewport};
@@ -27,7 +27,6 @@ const COMMAND_QUIET: Duration = Duration::from_millis(200);
 const COMMAND_FALLBACK: Duration = Duration::from_millis(2500);
 const DEFAULT_SIZE: (u16, u16) = (80, 24);
 const DEFAULT_CELL_SIZE: (u16, u16) = (8, 16);
-const MAX_CELL_SIZE: u16 = 512;
 const CONTROL_CLIENT_ID: ClientId = 0;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -46,6 +45,42 @@ fn capture_completed_screen(
         let screen = terminal.screen()?;
         *completed = screen.clone();
         Ok(screen)
+    }
+}
+
+/// Capture a terminal's frame for publication without ever failing publication.
+/// A failed capture (e.g. Ghostty rejecting state produced by untrusted PTY output)
+/// keeps the last completed frame, so the pane freezes instead of the service exiting.
+/// Errors are logged on entering and leaving the failed state, not on every frame.
+fn capture_or_keep_completed(
+    terminal_id: TerminalId,
+    terminal: &mut Terminal,
+    completed: &mut Screen,
+    failed: &mut bool,
+) -> Screen {
+    let result = capture_completed_screen(terminal, completed);
+    report_capture(terminal_id, "screen", failed, result.as_ref().err());
+    result.unwrap_or_else(|_| completed.clone())
+}
+
+fn report_capture(
+    terminal_id: TerminalId,
+    what: &str,
+    failed: &mut bool,
+    error: Option<&griz_vt::Error>,
+) {
+    match error {
+        Some(error) if !*failed => {
+            *failed = true;
+            eprintln!(
+                "griz-core: terminal {terminal_id} {what} capture failed; keeping its last frame: {error}"
+            );
+        }
+        None if *failed => {
+            *failed = false;
+            eprintln!("griz-core: terminal {terminal_id} {what} capture recovered");
+        }
+        _ => {}
     }
 }
 
@@ -203,6 +238,118 @@ mod pacing_tests {
     }
 }
 
+#[cfg(test)]
+mod capture_failure_tests {
+    use super::*;
+    use std::sync::mpsc::sync_channel;
+
+    fn screen_text(screen: &Screen) -> String {
+        screen
+            .cells
+            .iter()
+            .flatten()
+            .map(|cell| cell.text.as_str())
+            .collect()
+    }
+
+    fn take_view(outbox: &Outbox) -> ViewState {
+        match outbox.take_view() {
+            Some(Event::View { state }) => state,
+            other => panic!("expected a published view, got {other:?}"),
+        }
+    }
+
+    fn frame(state: &ViewState, terminal_id: TerminalId) -> &Screen {
+        &state
+            .terminals
+            .iter()
+            .find(|frame| frame.id == terminal_id)
+            .unwrap_or_else(|| panic!("terminal {terminal_id} frame missing"))
+            .screen
+    }
+
+    fn vt(service: &mut Service, terminal_id: TerminalId) -> &mut Terminal {
+        let (workspace, terminal) = service.terminal_location(terminal_id).unwrap();
+        &mut service.workspaces[workspace].terminals[terminal].vt
+    }
+
+    #[test]
+    fn a_failing_screen_capture_keeps_its_last_frame_without_stopping_the_service() {
+        let dir = std::env::temp_dir().join(format!(
+            "griz-core-capture-failure-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let (tx, rx) = sync_channel(1024);
+        let mut service = Service::new("/bin/sh".into(), dir.clone(), tx.clone()).unwrap();
+        let outbox = Arc::new(Outbox::default());
+        service.attach(1, 80, 24, WorkspaceAccent::default(), outbox.clone());
+        service.process_command(
+            1,
+            1,
+            Command::SplitTerminal {
+                terminal_id: 1,
+                direction: SplitDirection::Vertical,
+            },
+        );
+        let state = take_view(&outbox);
+        assert_eq!(
+            state.terminals.iter().map(|f| f.id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+
+        vt(&mut service, 1).write(b"\x1b[2J\x1b[Hbefore");
+        service.publish_all();
+        let before = frame(&take_view(&outbox), 1).clone();
+        assert!(screen_text(&before).starts_with("before"));
+
+        // Every capture of terminal 1 now fails, as if Ghostty rejected its state.
+        vt(&mut service, 1).set_fail_snapshots(true);
+        vt(&mut service, 1).write(b"\x1b[2J\x1b[Hafter");
+        vt(&mut service, 2).write(b"\x1b[2J\x1b[Hsecond");
+        service.publish_all();
+        let state = take_view(&outbox);
+        assert_eq!(
+            frame(&state, 1),
+            &before,
+            "failed pane keeps its last frame"
+        );
+        assert!(screen_text(frame(&state, 2)).starts_with("second"));
+        let (workspace, terminal) = service.terminal_location(1).unwrap();
+        assert!(service.workspaces[workspace].terminals[terminal].capture_failed);
+
+        // The event loop keeps serving commands while the capture keeps failing,
+        // and stops only on an explicit shutdown.
+        tx.send(Message::Command {
+            client_id: 1,
+            serial: 2,
+            command: Command::SetPreview { target: None },
+        })
+        .unwrap();
+        tx.send(Message::Shutdown).unwrap();
+        service.run(rx);
+        let state = take_view(&outbox);
+        assert_eq!(state.ack, 2);
+        assert_eq!(frame(&state, 1), &before);
+        assert!(screen_text(frame(&state, 2)).contains("second"));
+        assert!(outbox.is_stopping());
+
+        // Captures resume once the terminal can be captured again.
+        vt(&mut service, 1).set_fail_snapshots(false);
+        service.publish_all();
+        let state = take_view(&outbox);
+        assert!(screen_text(frame(&state, 1)).contains("after"));
+        let (workspace, terminal) = service.terminal_location(1).unwrap();
+        assert!(!service.workspaces[workspace].terminals[terminal].capture_failed);
+        drop(service);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 struct TerminalRecord {
     id: TerminalId,
     label: String,
@@ -215,6 +362,8 @@ struct TerminalRecord {
     /// Last live frame completed outside a render hold. New clients use this prior
     /// frame, initially blank, rather than reading held live cells.
     completed_screen: Screen,
+    /// Whether the last live capture failed; limits logging to state transitions.
+    capture_failed: bool,
     render_hold_deadline: Option<Instant>,
     session: Session,
     exited: Option<String>,
@@ -251,6 +400,7 @@ impl TerminalRecord {
             cell_size,
             vt,
             completed_screen,
+            capture_failed: false,
             render_hold_deadline: None,
             session,
             exited: None,
@@ -322,6 +472,8 @@ struct Client {
     /// Last completed frame for each currently visible real pane, including history.
     /// Pruned on publication to MAX_PANES_PER_TAB; never retain every visited screen.
     completed_screens: HashMap<TerminalId, Screen>,
+    /// Terminals whose scrolled-history capture last failed for this client.
+    failed_viewports: HashSet<TerminalId>,
     pending_paste: Option<PendingPaste>,
     next_paste_id: u64,
     ack: u64,
@@ -390,108 +542,103 @@ impl Service {
         })
     }
 
-    pub fn run(&mut self, rx: Receiver<Message>) -> Result<()> {
+    /// Serve until every sender disconnects or a client requests shutdown, then
+    /// terminate all shells. Per-terminal and per-command failures are reported to
+    /// clients or stderr and never end the loop; publication is infallible by type.
+    pub fn run(&mut self, rx: Receiver<Message>) {
         let mut directory_deadline = Instant::now();
-        let result = (|| {
-            loop {
-                // A continuously full PTY queue must not starve hold recovery or frames.
-                self.recover_expired_render_holds();
-                self.deliver_due_commands();
-                if self
-                    .frame_deadline
-                    .is_some_and(|deadline| Instant::now() >= deadline)
-                {
-                    self.flush_dirty()?;
-                }
-                // Shells need not print a prompt (or use OSC 7) after changing directory.
-                // Poll independently of PTY output, but sleep indefinitely without clients
-                // or workspaces. Check here so continuous output cannot starve updates.
-                let watch_directories = !self.clients.is_empty() && !self.workspaces.is_empty();
-                if watch_directories && Instant::now() >= directory_deadline {
-                    directory_deadline = Instant::now() + DIRECTORY_INTERVAL;
-                    if self.refresh_directories() {
-                        self.publish_all()?;
-                    }
-                }
-                let deadline = self
-                    .frame_deadline
-                    .into_iter()
-                    .chain(self.next_render_hold_deadline())
-                    .chain(self.next_command_deadline())
-                    .chain(watch_directories.then_some(directory_deadline))
-                    .min();
-                let message = if let Some(deadline) = deadline {
-                    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                        Ok(message) => message,
-                        Err(RecvTimeoutError::Timeout) => continue,
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    }
-                } else {
-                    match rx.recv() {
-                        Ok(message) => message,
-                        Err(_) => break,
-                    }
-                };
-
-                match message {
-                    Message::Attach {
-                        client_id,
-                        cols,
-                        rows,
-                        default_workspace_accent,
-                        outbox,
-                    } => self.attach(client_id, cols, rows, default_workspace_accent, outbox)?,
-                    Message::Detach { client_id } => self.detach(client_id),
-                    Message::Command {
-                        client_id,
-                        serial,
-                        command,
-                    } => self.process_command(client_id, serial, command)?,
-                    Message::Control {
-                        api_version,
-                        command,
-                        reply,
-                    } => {
-                        let _ = reply.send(self.process_control(api_version, command)?);
-                    }
-                    Message::Output {
-                        terminal_id,
-                        generation,
-                        bytes,
-                    } => self.output(terminal_id, generation, bytes),
-                    Message::Exited {
-                        terminal_id,
-                        generation,
-                        status,
-                    } => self.exited(terminal_id, generation, status)?,
-                    Message::Shutdown => {
-                        for client in self.clients.values() {
-                            client.outbox.stopping();
-                        }
-                        break;
-                    }
+        loop {
+            // A continuously full PTY queue must not starve hold recovery or frames.
+            self.recover_expired_render_holds();
+            self.deliver_due_commands();
+            if self
+                .frame_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                self.flush_dirty();
+            }
+            // Shells need not print a prompt (or use OSC 7) after changing directory.
+            // Poll independently of PTY output, but sleep indefinitely without clients
+            // or workspaces. Check here so continuous output cannot starve updates.
+            let watch_directories = !self.clients.is_empty() && !self.workspaces.is_empty();
+            if watch_directories && Instant::now() >= directory_deadline {
+                directory_deadline = Instant::now() + DIRECTORY_INTERVAL;
+                if self.refresh_directories() {
+                    self.publish_all();
                 }
             }
-            Ok(())
-        })();
+            let deadline = self
+                .frame_deadline
+                .into_iter()
+                .chain(self.next_render_hold_deadline())
+                .chain(self.next_command_deadline())
+                .chain(watch_directories.then_some(directory_deadline))
+                .min();
+            let message = if let Some(deadline) = deadline {
+                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(message) => message,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(message) => message,
+                    Err(_) => break,
+                }
+            };
+
+            match message {
+                Message::Attach {
+                    client_id,
+                    cols,
+                    rows,
+                    default_workspace_accent,
+                    outbox,
+                } => self.attach(client_id, cols, rows, default_workspace_accent, outbox),
+                Message::Detach { client_id } => self.detach(client_id),
+                Message::Command {
+                    client_id,
+                    serial,
+                    command,
+                } => self.process_command(client_id, serial, command),
+                Message::Control {
+                    api_version,
+                    command,
+                    reply,
+                } => {
+                    let _ = reply.send(self.process_control(api_version, command));
+                }
+                Message::Output {
+                    terminal_id,
+                    generation,
+                    bytes,
+                } => self.output(terminal_id, generation, bytes),
+                Message::Exited {
+                    terminal_id,
+                    generation,
+                    status,
+                } => self.exited(terminal_id, generation, status),
+                Message::Shutdown => {
+                    for client in self.clients.values() {
+                        client.outbox.stopping();
+                    }
+                    break;
+                }
+            }
+        }
         self.shutdown();
-        result
     }
 
-    fn process_control(
-        &mut self,
-        api_version: u16,
-        command: ControlCommand,
-    ) -> Result<ControlResponse> {
+    fn process_control(&mut self, api_version: u16, command: ControlCommand) -> ControlResponse {
         self.refresh_directories();
         if api_version != CONTROL_API_VERSION {
-            return Ok(ControlResponse::Error {
+            return ControlResponse::Error {
                 api_version: CONTROL_API_VERSION,
                 message: format!(
                     "unsupported control API version {api_version}; core supports {CONTROL_API_VERSION}"
                 ),
                 state: self.control_state(),
-            });
+            };
         }
 
         let state_only = matches!(command, ControlCommand::State);
@@ -505,20 +652,20 @@ impl Service {
             self.invalidate_stale_pastes();
             self.dirty.clear();
             self.frame_deadline = None;
-            self.publish_all()?;
+            self.publish_all();
         }
 
         match result {
-            Ok(result) => Ok(ControlResponse::Ok {
+            Ok(result) => ControlResponse::Ok {
                 api_version: CONTROL_API_VERSION,
                 result,
                 state: self.control_state(),
-            }),
-            Err(message) => Ok(ControlResponse::Error {
+            },
+            Err(message) => ControlResponse::Error {
                 api_version: CONTROL_API_VERSION,
                 message,
                 state: self.control_state(),
-            }),
+            },
         }
     }
 
@@ -731,6 +878,7 @@ impl Service {
                 preview: None,
                 viewports: HashMap::new(),
                 completed_screens: HashMap::new(),
+                failed_viewports: HashSet::new(),
                 pending_paste: None,
                 next_paste_id: 1,
                 ack: 0,
@@ -746,7 +894,7 @@ impl Service {
         rows: u16,
         default_workspace_accent: WorkspaceAccent,
         outbox: Arc<Outbox>,
-    ) -> Result<()> {
+    ) {
         // Initialize before publishing any view; never let a reconnect or another
         // window's preferences overwrite a workspace's shared accent.
         if self.initial_workspace_unclaimed {
@@ -785,6 +933,7 @@ impl Service {
                 preview: None,
                 viewports: HashMap::new(),
                 completed_screens: HashMap::new(),
+                failed_viewports: HashSet::new(),
                 pending_paste: None,
                 next_paste_id: 1,
                 ack: 0,
@@ -810,14 +959,9 @@ impl Service {
         }
     }
 
-    fn process_command(
-        &mut self,
-        client_id: ClientId,
-        serial: u64,
-        command: Command,
-    ) -> Result<()> {
+    fn process_command(&mut self, client_id: ClientId, serial: u64, command: Command) {
         let Some(client) = self.clients.get_mut(&client_id) else {
-            return Ok(());
+            return;
         };
         if serial <= client.ack {
             client.outbox.error(
@@ -827,7 +971,8 @@ impl Service {
                     client.ack
                 ),
             );
-            return self.publish_views(&[client_id]);
+            self.publish_views(&[client_id]);
+            return;
         }
         client.ack = serial;
         let outbox = client.outbox.clone();
@@ -863,7 +1008,6 @@ impl Service {
                 self.pending_input_acks.insert(client_id);
                 self.frame_deadline
                     .get_or_insert_with(|| Instant::now() + FRAME_INTERVAL);
-                Ok(())
             }
             Ok(Outcome::Requester) if !directories_changed => self.publish_views(&[client_id]),
             Ok(_) => {
@@ -1055,6 +1199,14 @@ impl Service {
             Command::ConfirmPaste { paste_id } => self.confirm_paste(client_id, paste_id),
             Command::CancelPaste { paste_id } => self.cancel_paste(client_id, paste_id),
             Command::Mouse { terminal_id, event } => {
+                event
+                    .validate()
+                    .map_err(|message| format!("terminal mouse input: {message}"))?;
+                // Hover motion legitimately targets any pane in the live layout, not only
+                // the selected one; never another tab, workspace, or preview.
+                if !self.visible_terminal_ids(client_id).contains(&terminal_id) {
+                    return Err(format!("terminal {terminal_id} is not visible"));
+                }
                 let (workspace_index, terminal_index) = self
                     .terminal_location(terminal_id)
                     .ok_or_else(|| format!("unknown terminal {terminal_id}"))?;
@@ -1108,6 +1260,13 @@ impl Service {
             } => {
                 if self.terminal_location(terminal_id).is_none() {
                     return Err(format!("unknown terminal {terminal_id}"));
+                }
+                // Same rule as SetCellSize: a client sizes only panes it lays out.
+                // Previews and other tabs keep their size until selected.
+                if !self.visible_terminal_ids(client_id).contains(&terminal_id) {
+                    return Err(format!(
+                        "terminal {terminal_id} is not a visible pane in the live layout"
+                    ));
                 }
                 let size = dimensions(cols, rows);
                 self.resize_terminal(terminal_id, size);
@@ -1825,13 +1984,13 @@ impl Service {
         }
     }
 
-    fn exited(&mut self, terminal_id: TerminalId, generation: u64, status: String) -> Result<()> {
+    fn exited(&mut self, terminal_id: TerminalId, generation: u64, status: String) {
         let Some((workspace_index, terminal_index)) = self.terminal_location(terminal_id) else {
-            return Ok(());
+            return;
         };
         let terminal = &mut self.workspaces[workspace_index].terminals[terminal_index];
         if terminal.generation != generation {
-            return Ok(());
+            return;
         }
         terminal.exited = Some(status);
         terminal.pending_command = None;
@@ -2037,7 +2196,7 @@ impl Service {
         }
     }
 
-    fn flush_dirty(&mut self) -> Result<()> {
+    fn flush_dirty(&mut self) {
         let clients = self
             .clients
             .keys()
@@ -2060,13 +2219,13 @@ impl Service {
         self.publish_views(&clients)
     }
 
-    fn publish_all(&mut self) -> Result<()> {
+    fn publish_all(&mut self) {
         self.catalog_dirty = false;
         let clients = self.clients.keys().copied().collect::<Vec<_>>();
         self.publish_views(&clients)
     }
 
-    fn publish_views(&mut self, client_ids: &[ClientId]) -> Result<()> {
+    fn publish_views(&mut self, client_ids: &[ClientId]) {
         let specs = client_ids
             .iter()
             .filter_map(|client_id| {
@@ -2095,8 +2254,12 @@ impl Service {
         for terminal_id in terminal_ids {
             if let Some((workspace_index, terminal_index)) = self.terminal_location(terminal_id) {
                 let terminal = &mut self.workspaces[workspace_index].terminals[terminal_index];
-                let screen =
-                    capture_completed_screen(&mut terminal.vt, &mut terminal.completed_screen)?;
+                let screen = capture_or_keep_completed(
+                    terminal_id,
+                    &mut terminal.vt,
+                    &mut terminal.completed_screen,
+                    &mut terminal.capture_failed,
+                );
                 screens.insert(terminal_id, screen);
             }
         }
@@ -2137,6 +2300,11 @@ impl Service {
                 .unwrap()
                 .completed_screens
                 .retain(|id, _| visible.contains(id));
+            self.clients
+                .get_mut(&client_id)
+                .unwrap()
+                .failed_viewports
+                .retain(|id| visible.contains(id));
             let mut terminals: Vec<_> = frames
                 .into_iter()
                 .filter(|frame| visible.contains(&frame.id))
@@ -2155,14 +2323,30 @@ impl Service {
                         &frame.screen,
                     );
                 } else {
-                    if let Some(viewport) = self.clients[&client_id].viewports.get(&frame.id) {
-                        frame.screen = self.workspaces[workspace].terminals[terminal]
+                    let client = self.clients.get_mut(&client_id).unwrap();
+                    if let Some(viewport) = client.viewports.get(&frame.id) {
+                        let result = self.workspaces[workspace].terminals[terminal]
                             .vt
-                            .screen_at(viewport)?;
+                            .screen_at(viewport);
+                        let mut failed = client.failed_viewports.contains(&frame.id);
+                        report_capture(frame.id, "history", &mut failed, result.as_ref().err());
+                        if failed {
+                            client.failed_viewports.insert(frame.id);
+                        } else {
+                            client.failed_viewports.remove(&frame.id);
+                        }
+                        match result {
+                            Ok(screen) => frame.screen = screen,
+                            // Keep this client's last scrolled frame rather than jumping
+                            // to live output it did not ask to follow.
+                            Err(_) => {
+                                if let Some(previous) = client.completed_screens.get(&frame.id) {
+                                    frame.screen = previous.clone();
+                                }
+                            }
+                        }
                     }
-                    self.clients
-                        .get_mut(&client_id)
-                        .unwrap()
+                    client
                         .completed_screens
                         .insert(frame.id, frame.screen.clone());
                 }
@@ -2184,7 +2368,6 @@ impl Service {
                 },
             });
         }
-        Ok(())
     }
 
     fn control_state(&self) -> ControlState {

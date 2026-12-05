@@ -9,3 +9,6 @@ griz-protocol = { path = "../griz-protocol" }
 griz-vt = { path = "../griz-vt" }
 portable-pty = "0.9"
 libc = "0.2"
+
+[dev-dependencies]
+griz-vt = { path = "../griz-vt", features = ["test-hooks"] }

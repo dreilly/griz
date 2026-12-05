@@ -5,6 +5,10 @@ edition = "2024"
 publish = false
 build = "build.rs"
 
+[features]
+# Deterministic failure injection for downstream tests; never enable in release builds.
+test-hooks = []
+
 [dependencies]
 griz-protocol = { path = "../griz-protocol" }
 png = "0.18"

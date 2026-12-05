@@ -101,5 +101,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         std::process::id(),
         path.display()
     );
-    service.run(rx)
+    service.run(rx);
+    Ok(())
 }
